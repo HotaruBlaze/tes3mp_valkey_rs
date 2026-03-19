@@ -1,7 +1,7 @@
 # --------------------------------------------------
 # Config
 # --------------------------------------------------
-CRATE_NAME = tes3mp_valkey
+CRATE_NAME = tes3mp_valkey_rs
 TARGET_DIR = target
 PROFILE ?= debug
 
