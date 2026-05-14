@@ -77,9 +77,20 @@ struct GlobalState {
     client: Arc<Mutex<Option<redis::Client>>>,
     connection_manager: Arc<Mutex<Option<redis::aio::ConnectionManager>>>,
     channels: Arc<RwLock<HashMap<String, Arc<ChannelState>>>>,
+    username: Arc<RwLock<Option<String>>>,
+    password: Arc<RwLock<Option<String>>>,
+    rootpath: Arc<RwLock<Option<String>>>,
 }
 
 impl UserData for GlobalState {}
+
+fn get_rootpath_key(rootpath: &Option<String>, key: &str) -> String {
+    if let Some(ref rp) = rootpath {
+        format!("{}_{}", rp, key)
+    } else {
+        key.to_string()
+    }
+}
 
 fn get_runtime_handle() -> tokio::runtime::Handle {
     GLOBAL_RUNTIME.get_or_init(|| {
@@ -160,21 +171,42 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
         client: Arc::new(Mutex::new(None)),
         connection_manager: Arc::new(Mutex::new(None)),
         channels: Arc::new(RwLock::new(HashMap::new())),
+        username: Arc::new(RwLock::new(None)),
+        password: Arc::new(RwLock::new(None)),
+        rootpath: Arc::new(RwLock::new(None)),
     });
     
     lua.set_app_data(state.clone());
 
     let init_state = state.clone();
-    let initialize = lua.create_function(move |_lua: &Lua, url: String| -> LuaResult<String> {
+    let initialize = lua.create_function(move |_lua: &Lua, (url, username, password, rootpath): (String, Option<String>, Option<String>, Option<String>)| -> LuaResult<String> {
         let inner_state = init_state.clone();
         let handle = get_runtime_handle();
         
-        log_debug(&format!("Lua called initialize({})", url));
+        log_debug(&format!("Lua called initialize({}, username={:?}, password={:?}, rootpath={:?})", url, username, password, rootpath));
         
         let result = handle.block_on(async move {
-            log_debug(&format!("Connecting to {}", url));
+            // Build URL with credentials if provided
+            let full_url = if let (Some(ref user), Some(ref _pass)) = (&username, &password) {
+                // Parse the base URL and insert credentials
+                if url.contains('@') {
+                    url.clone()
+                } else {
+                    if let Some(at_pos) = url.find("://") {
+                        let scheme = &url[..at_pos + 3];
+                        let rest = &url[at_pos + 3..];
+                        format!("{}:{}@{}", scheme, user, rest)
+                    } else {
+                        url.clone()
+                    }
+                }
+            } else {
+                url.clone()
+            };
             
-            let client = redis::Client::open(url.as_str())
+            log_debug(&format!("Connecting to {}", full_url));
+            
+            let client = redis::Client::open(full_url.as_str())
                 .map_err(|e| LuaError::RuntimeError(format!("Connection error: {}", e)))?;
             
             let conn = client.get_connection_manager().await
@@ -188,6 +220,9 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
             
             *inner_state.client.lock().await = Some(client);
             *inner_state.connection_manager.lock().await = Some(conn);
+            *inner_state.username.write().await = username;
+            *inner_state.password.write().await = password;
+            *inner_state.rootpath.write().await = rootpath;
             *inner_state.initialized.write().await = true;
             
             log_debug("Valkey plugin fully initialized");
@@ -205,24 +240,28 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let subscribe = lua.create_function(move |_lua: &Lua, channel: String| -> LuaResult<()> {
         let inner_state = sub_state.clone();
         let handle = get_runtime_handle();
-        let channel_for_log = channel.clone();
         
         let result = handle.block_on(async move {
             let client_opt = inner_state.client.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let client = client_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
             
+            let prefixed_channel = get_rootpath_key(&rootpath, &channel);
+            let channel_for_log = prefixed_channel.clone();
+            
             let message_queue = Arc::new(Mutex::new(Vec::new()));
             
-            subscribe_to_channel(client, channel.clone(), message_queue.clone()).await
+            subscribe_to_channel(client, prefixed_channel.clone(), message_queue.clone()).await
                 .map_err(|e| LuaError::RuntimeError(format!("Subscribe error: {}", e)))?;
             
             let channel_state = Arc::new(ChannelState {
                 message_queue,
             });
             
+            // Store with original channel name for lookup
             inner_state.channels.write().await.insert(channel.clone(), channel_state);
             log_debug(&format!("Channel '{}' registered in state", channel_for_log));
             
@@ -251,23 +290,26 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
         
         let result = handle.block_on(async move {
             let client_opt = inner_state.client.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let client = client_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
             
             for channel in channels {
+                let prefixed_channel = get_rootpath_key(&rootpath, &channel);
                 let message_queue = Arc::new(Mutex::new(Vec::new()));
                 
-                subscribe_to_channel(client.clone(), channel.clone(), message_queue.clone()).await
-                    .map_err(|e| LuaError::RuntimeError(format!("Subscribe error for '{}': {}", channel, e)))?;
+                subscribe_to_channel(client.clone(), prefixed_channel.clone(), message_queue.clone()).await
+                    .map_err(|e| LuaError::RuntimeError(format!("Subscribe error for '{}': {}", prefixed_channel, e)))?;
                 
                 let channel_state = Arc::new(ChannelState {
                     message_queue,
                 });
                 
+                // Store with original channel name for lookup
                 inner_state.channels.write().await.insert(channel.clone(), channel_state);
-                log_debug(&format!("Channel '{}' registered in state", channel));
+                log_debug(&format!("Channel '{}' registered in state", prefixed_channel));
             }
             
             Ok::<_, LuaError>(())
@@ -280,15 +322,18 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let publish = lua.create_function(move |_lua: &Lua, (channel, message): (String, String)| -> LuaResult<i64> {
         let inner_state = pub_state.clone();
         let handle = get_runtime_handle();
-        let channel_for_log = channel.clone();
-        let msg_for_log = message.clone();
         
         let result = handle.block_on(async move {
             let conn_mgr_opt = inner_state.connection_manager.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let mut conn = conn_mgr_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
+            
+            let prefixed_channel = get_rootpath_key(&rootpath, &channel);
+            let channel_for_log = prefixed_channel.clone();
+            let msg_for_log = message.clone();
             
             log_debug(&format!("Publishing to channel '{}'", channel_for_log));
             let subscribers: i64 = conn.publish(channel_for_log.as_str(), msg_for_log.as_str()).await
@@ -369,14 +414,17 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let get_valkey = lua.create_function(move |_lua: &Lua, key: String| -> LuaResult<Option<String>> {
         let inner_state = get_state.clone();
         let handle = get_runtime_handle();
-        let key_for_log = key.clone();
         
         let result = handle.block_on(async move {
             let conn_mgr_opt = inner_state.connection_manager.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let mut conn = conn_mgr_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
+            
+            let prefixed_key = get_rootpath_key(&rootpath, &key);
+            let key_for_log = prefixed_key.clone();
             
             let value: Option<String> = conn.get(key_for_log.as_str()).await
                 .map_err(|e| LuaError::RuntimeError(format!("GET error for '{}': {}", key_for_log, e)))?;
@@ -391,15 +439,18 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let set_valkey = lua.create_function(move |_lua: &Lua, (key, value): (String, String)| -> LuaResult<()> {
         let inner_state = set_state.clone();
         let handle = get_runtime_handle();
-        let key_for_log = key.clone();
-        let value_for_log = value.clone();
         
         let result = handle.block_on(async move {
             let conn_mgr_opt = inner_state.connection_manager.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let mut conn = conn_mgr_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
+            
+            let prefixed_key = get_rootpath_key(&rootpath, &key);
+            let key_for_log = prefixed_key.clone();
+            let value_for_log = value.clone();
             
             conn.set::<_, _, ()>(key_for_log.as_str(), value_for_log.as_str()).await
                 .map_err(|e| LuaError::RuntimeError(format!("SET error for '{}': {}", key_for_log, e)))?;
@@ -416,15 +467,18 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let setex_valkey = lua.create_function(move |_lua: &Lua, (key, seconds, value): (String, i64, String)| -> LuaResult<()> {
         let inner_state = setex_state.clone();
         let handle = get_runtime_handle();
-        let key_for_log = key.clone();
-        let seconds_for_log = seconds;
         
         let result = handle.block_on(async move {
             let conn_mgr_opt = inner_state.connection_manager.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let mut conn = conn_mgr_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
+            
+            let prefixed_key = get_rootpath_key(&rootpath, &key);
+            let key_for_log = prefixed_key.clone();
+            let seconds_for_log = seconds;
             
             conn.set_ex::<_, _, ()>(key_for_log.as_str(), value.as_str(), seconds_for_log as u64).await
                 .map_err(|e| LuaError::RuntimeError(format!("SETEX error for '{}': {}", key_for_log, e)))?;
@@ -441,14 +495,17 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let del_valkey = lua.create_function(move |_lua: &Lua, key: String| -> LuaResult<i32> {
         let inner_state = del_state.clone();
         let handle = get_runtime_handle();
-        let key_for_log = key.clone();
         
         let result = handle.block_on(async move {
             let conn_mgr_opt = inner_state.connection_manager.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let mut conn = conn_mgr_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
+            
+            let prefixed_key = get_rootpath_key(&rootpath, &key);
+            let key_for_log = prefixed_key.clone();
             
             let count: i32 = conn.del(key_for_log.as_str()).await
                 .map_err(|e| LuaError::RuntimeError(format!("DEL error for '{}': {}", key_for_log, e)))?;
@@ -465,14 +522,17 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let exists_valkey = lua.create_function(move |_lua: &Lua, key: String| -> LuaResult<bool> {
         let inner_state = exists_state.clone();
         let handle = get_runtime_handle();
-        let key_for_log = key.clone();
         
         let result = handle.block_on(async move {
             let conn_mgr_opt = inner_state.connection_manager.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let mut conn = conn_mgr_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
+            
+            let prefixed_key = get_rootpath_key(&rootpath, &key);
+            let key_for_log = prefixed_key.clone();
             
             let exists: bool = conn.exists(key_for_log.as_str()).await
                 .map_err(|e| LuaError::RuntimeError(format!("EXISTS error for '{}': {}", key_for_log, e)))?;
@@ -487,15 +547,18 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let json_get = lua.create_function(move |lua: &Lua, (key, path): (String, Option<String>)| -> LuaResult<LuaValue> {
         let inner_state = json_get_state.clone();
         let handle = get_runtime_handle();
-        let key_for_log = key.clone();
         let path_str = path.unwrap_or_else(|| "$".to_string());
         
         let result: LuaResult<Option<String>> = handle.block_on(async move {
             let conn_mgr_opt = inner_state.connection_manager.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let mut conn = conn_mgr_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
+            
+            let prefixed_key = get_rootpath_key(&rootpath, &key);
+            let key_for_log = prefixed_key.clone();
             
             let json_result: Option<String> = redis::cmd("JSON.GET")
                 .arg(key_for_log.as_str())
@@ -692,15 +755,18 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     let json_set = lua.create_function(move |_lua: &Lua, (key, path, value): (String, Option<String>, String)| -> LuaResult<()> {
         let inner_state = json_set_state.clone();
         let handle = get_runtime_handle();
-        let key_for_log = key.clone();
         let path_str = path.unwrap_or_else(|| "$".to_string());
         
         let result = handle.block_on(async move {
             let conn_mgr_opt = inner_state.connection_manager.lock().await.clone();
+            let rootpath = inner_state.rootpath.read().await.clone();
             
             let mut conn = conn_mgr_opt.ok_or_else(|| {
                 LuaError::RuntimeError("Valkey not initialized. Call initialize() first.".to_string())
             })?;
+            
+            let prefixed_key = get_rootpath_key(&rootpath, &key);
+            let key_for_log = prefixed_key.clone();
             
             redis::cmd("JSON.SET")
                 .arg(key_for_log.as_str())
@@ -728,6 +794,44 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
         Ok(DEBUG_MODE.load(Ordering::Relaxed))
     })?;
 
+    let username_state = state.clone();
+    let get_username = lua.create_function(move |_lua: &Lua, ()| -> LuaResult<Option<String>> {
+        let handle = get_runtime_handle();
+        let state_clone = username_state.clone();
+        Ok(handle.block_on(async move {
+            state_clone.username.read().await.clone()
+        }))
+    })?;
+
+    let password_state = state.clone();
+    let get_password = lua.create_function(move |_lua: &Lua, ()| -> LuaResult<Option<String>> {
+        let handle = get_runtime_handle();
+        let state_clone = password_state.clone();
+        Ok(handle.block_on(async move {
+            state_clone.password.read().await.clone()
+        }))
+    })?;
+
+    let rootpath_state = state.clone();
+    let get_rootpath = lua.create_function(move |_lua: &Lua, ()| -> LuaResult<Option<String>> {
+        let handle = get_runtime_handle();
+        let state_clone = rootpath_state.clone();
+        Ok(handle.block_on(async move {
+            state_clone.rootpath.read().await.clone()
+        }))
+    })?;
+
+    let set_rootpath_state = state.clone();
+    let set_rootpath = lua.create_function(move |_lua: &Lua, rootpath: Option<String>| -> LuaResult<()> {
+        let handle = get_runtime_handle();
+        let state_clone = set_rootpath_state.clone();
+        handle.block_on(async move {
+            *state_clone.rootpath.write().await = rootpath.clone();
+            log_debug(&format!("Rootpath set to: {:?}", rootpath));
+            Ok(())
+        })
+    })?;
+
     exports.set("initialize", initialize)?;
     exports.set("subscribe", subscribe)?;
     exports.set("subscribe_multiple", subscribe_multiple)?;
@@ -743,6 +847,10 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
     exports.set("json_set", json_set)?;
     exports.set("set_debug", set_debug)?;
     exports.set("get_debug", get_debug)?;
+    exports.set("get_username", get_username)?;
+    exports.set("get_password", get_password)?;
+    exports.set("get_rootpath", get_rootpath)?;
+    exports.set("set_rootpath", set_rootpath)?;
 
     Ok(exports)
 }

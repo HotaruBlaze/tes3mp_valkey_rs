@@ -31,16 +31,29 @@ local function ValkeyLog(msg)
 end
 
 -- Initialize Valkey connection
+-- config table can contain:
+--   url: Redis connection URL (default: "redis://localhost:6379")
+--   username: Username for ACL authentication (optional)
+--   password: Password for ACL authentication (optional)
+--   rootpath: Prefix for all keys/channels (optional, e.g., "tes3mp_1")
 Valkey.initialize = function(config)
     if redisInitialized then
         ValkeyLog("Valkey is already initialized")
         return true
     end
 
+    config = config or {}
     redisUrl = config.url or "redis://localhost:6379"
+    local username = config.username
+    local password = config.password
+    local rootpath = config.rootpath
     
     ValkeyLog("Initializing Valkey connection to: " .. redisUrl)
-    local initResult = tes3mp_redis.initialize(redisUrl)
+    if rootpath then
+        ValkeyLog("Using rootpath: " .. rootpath)
+    end
+    
+    local initResult = tes3mp_redis.initialize(redisUrl, username, password, rootpath)
     
     if initResult then
         ValkeyLog("Valkey initialized successfully")
