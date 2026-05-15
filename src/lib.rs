@@ -185,6 +185,12 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
         
         log_debug(&format!("Lua called initialize({}, username={:?}, password={:?}, rootpath={:?})", url, username, password, rootpath));
         
+        // Handle empty URL - throw Lua error
+        if url.trim().is_empty() {
+            log_debug("Empty URL provided");
+            return Err(LuaError::RuntimeError("Redis URL cannot be empty".to_string()));
+        }
+        
         let result = handle.block_on(async move {
             // Build URL with credentials if provided
             let full_url = if let (Some(ref user), Some(ref _pass)) = (&username, &password) {
@@ -230,9 +236,10 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
             Ok::<_, LuaError>("OK".to_string())
         });
         
+        // Throw Lua error for connection failures
         result.map_err(|e| {
             log_debug(&format!("initialize returned: {}", e));
-            e
+            LuaError::RuntimeError(format!("Connection error: {}", e))
         })
     })?;
 
@@ -320,6 +327,11 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
 
     let pub_state = state.clone();
     let publish = lua.create_function(move |_lua: &Lua, (channel, message): (String, String)| -> LuaResult<i64> {
+        // Validate empty message
+        if message.trim().is_empty() {
+            return Err(LuaError::RuntimeError("Message cannot be empty".to_string()));
+        }
+        
         let inner_state = pub_state.clone();
         let handle = get_runtime_handle();
         
@@ -426,8 +438,14 @@ fn libtes3mp_valkey_rs(lua: &Lua) -> mlua::Result<Table<'_>> {
             let prefixed_key = get_rootpath_key(&rootpath, &key);
             let key_for_log = prefixed_key.clone();
             
-            let value: Option<String> = conn.get(key_for_log.as_str()).await
-                .map_err(|e| LuaError::RuntimeError(format!("GET error for '{}': {}", key_for_log, e)))?;
+            // Handle Redis errors gracefully by returning nil instead of throwing
+            let value: Option<String> = match conn.get(key_for_log.as_str()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    log_debug(&format!("GET error for '{}': {} - returning nil", key_for_log, e));
+                    return Ok(None);
+                }
+            };
             
             Ok(value)
         });
