@@ -19,7 +19,7 @@ local function print_section(title)
 end
 
 local function print_result(test_name, passed, message)
-    local status = passed and "✓ PASS" or "✗ FAIL"
+    local status = passed and "[PASS]" or "[FAIL]"
     print(status .. " - " .. test_name)
     if message then
         print("    " .. message)
@@ -214,25 +214,29 @@ print_section("Edge Cases and Error Handling")
 
 run_test("initialize with empty string", function()
     local ok, result = pcall(tes3mp_valkey.initialize, "")
-    if ok then
-        return true, "Handled empty string"
+    if not ok then
+        return true, "Error thrown: " .. tostring(result)
     else
-        return true, "Handled gracefully: " .. tostring(result)
+        return false, "Should have thrown error for empty string"
     end
 end)
 
 run_test("initialize with invalid URL", function()
     local ok, result = pcall(tes3mp_valkey.initialize, "not-a-valid-url")
-    if ok then
-        return true, "Handled invalid URL"
+    if not ok then
+        return true, "Error thrown: " .. tostring(result)
     else
-        return true, "Handled gracefully: " .. tostring(result)
+        return false, "Should have thrown error for invalid URL"
     end
 end)
 
 run_test("publish with empty message", function()
     local ok, err = pcall(tes3mp_valkey.publish, "test:channel", "")
-    return true, "Handled empty message"
+    if not ok then
+        return true, "Error thrown: " .. tostring(err)
+    else
+        return false, "Should have thrown error for empty message"
+    end
 end)
 
 run_test("get with empty key", function()
@@ -307,17 +311,17 @@ end)
 -- Summary
 print_header("Test Summary")
 print("\nTotal Tests: " .. (test_results.passed + test_results.failed + test_results.skipped))
-print("✓ Passed: " .. test_results.passed)
-print("✗ Failed: " .. test_results.failed)
-print("⊘ Skipped: " .. test_results.skipped)
+print("[PASS] Passed: " .. test_results.passed)
+print("[FAIL] Failed: " .. test_results.failed)
+print("[SKIP] Skipped: " .. test_results.skipped)
 
 local success_rate = test_results.passed / (test_results.passed + test_results.failed) * 100
 print(string.format("\nSuccess Rate: %.1f%%", success_rate))
 
 if test_results.failed == 0 then
-    print("\n✓ All tests passed!")
+    print("\n[SUCCESS] All tests passed!")
 else
-    print("\n✗ Some tests failed - review output above")
+    print("\n[ERROR] Some tests failed - review output above")
 end
 
 print("\n" .. string.rep("=", 60))

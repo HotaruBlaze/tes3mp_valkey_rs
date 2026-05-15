@@ -26,7 +26,7 @@ local function print_section(title)
 end
 
 local function print_result(test_name, passed, message)
-    local status = passed and "✓ PASS" or "✗ FAIL"
+    local status = passed and "[PASS]" or "[FAIL]"
     print(status .. " - " .. test_name)
     if message then
         print("    " .. message)
@@ -72,7 +72,7 @@ if load_success and module then
     print_result("Module Loading", true, "libtes3mp_valkey_rs loaded successfully")
 else
     print_result("Module Loading", false, "Failed to load libtes3mp_valkey_rs: " .. tostring(module))
-    print("\n✗ Cannot proceed with tests - module not available")
+    print("\n[ERROR] Cannot proceed with tests - module not available")
     os.exit(1)
 end
 
@@ -413,17 +413,17 @@ end)
 -- Summary
 print_header("Integration Test Summary")
 print("\nTotal Tests: " .. (test_results.passed + test_results.failed + test_results.skipped))
-print("✓ Passed: " .. test_results.passed)
-print("✗ Failed: " .. test_results.failed)
-print("⊘ Skipped: " .. test_results.skipped)
+print("[PASS] Passed: " .. test_results.passed)
+print("[FAIL] Failed: " .. test_results.failed)
+print("[SKIP] Skipped: " .. test_results.skipped)
 
 local success_rate = test_results.passed / (test_results.passed + test_results.failed) * 100
 print(string.format("\nSuccess Rate: %.1f%%", success_rate))
 
 if test_results.failed == 0 then
-    print("\n✓ All integration tests passed!")
+    print("\n[SUCCESS] All integration tests passed!")
 else
-    print("\n✗ Some tests failed - review output above")
+    print("\n[ERROR] Some tests failed - review output above")
 end
 
 print("\n" .. string.rep("=", 60))
