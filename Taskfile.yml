@@ -1,0 +1,171 @@
+version: '3'
+
+vars:
+  CRATE_NAME: tes3mp_valkey_rs
+  TARGET_DIR: target
+  PROFILE: debug
+
+  BASE_DEPLOY_PATH: /home/phoenix/TES3MP-Server/server
+  LIB_DEPLOY_DIR: "{{.BASE_DEPLOY_PATH}}/lib"
+  LUA_DEPLOY_DIR: "{{.BASE_DEPLOY_PATH}}/scripts/custom"
+  LUA_DIR: lua
+  LIB_FILE:
+    sh: |
+      PROFILE="${PROFILE:-debug}"
+
+      DLL="{{.TARGET_DIR}}/$PROFILE/lib{{.CRATE_NAME}}.dll"
+      DYLIB="{{.TARGET_DIR}}/$PROFILE/lib{{.CRATE_NAME}}.dylib"
+      SO="{{.TARGET_DIR}}/$PROFILE/lib{{.CRATE_NAME}}.so"
+
+      if test -f "$DLL"; then
+        echo "$DLL"
+      elif test -f "$DYLIB"; then
+        echo "$DYLIB"
+      elif test -f "$SO"; then
+        echo "$SO"
+      else
+        echo "$DLL"
+      fi
+
+# --------------------------------------------------
+# Setup
+# --------------------------------------------------
+tasks:
+  mkdir-lib-deploy:
+    cmds:
+      - mkdir -p "{{.LIB_DEPLOY_DIR}}"
+    status:
+      - test -d "{{.LIB_DEPLOY_DIR}}"
+
+  mkdir-lua-deploy:
+    cmds:
+      - mkdir -p "{{.LUA_DEPLOY_DIR}}"
+    status:
+      - test -d "{{.LUA_DEPLOY_DIR}}"
+
+# --------------------------------------------------
+# Build
+# --------------------------------------------------
+  clean:
+    cmds:
+      - cargo clean
+
+  build:
+    cmds:
+      - cargo build
+
+  build-release:
+    cmds:
+      - cargo build --release
+
+# --------------------------------------------------
+# Deploy
+# --------------------------------------------------
+  copy-lib:
+    deps: [mkdir-lib-deploy]
+    cmds:
+      - |
+        LIB_FILE="{{.LIB_FILE}}"
+
+        if [ -f "$LIB_FILE" ]; then
+          cp "$LIB_FILE" "{{.LIB_DEPLOY_DIR}}/"
+          echo "Copied library -> {{.LIB_DEPLOY_DIR}}/"
+        else
+          echo "ERROR: Library not found: $LIB_FILE"
+          exit 1
+        fi
+
+  copy-lua:
+    deps: [mkdir-lua-deploy]
+    cmds:
+      - |
+        if [ -d "{{.LUA_DIR}}" ]; then
+          cp -r "{{.LUA_DIR}}/"* "{{.LUA_DEPLOY_DIR}}/"
+        fi
+
+  deploy:
+    cmds:
+      - task: copy-lib
+      - task: copy-lua
+      - |
+        echo "Deployment complete:"
+        echo "  Library -> {{.LIB_DEPLOY_DIR}}"
+        echo "  Lua scripts -> {{.LUA_DEPLOY_DIR}}"
+
+# --------------------------------------------------
+# Test system (unified)
+# --------------------------------------------------
+  test-unit:
+    cmds:
+      - cargo build
+      - |
+        LIB="{{.LIB_FILE}}"
+        SCRIPT="scripts/test_api.lua"
+
+        if [ -z "$SCRIPT" ]; then
+          echo "SCRIPT missing"
+          exit 1
+        fi
+
+        case "$LIB" in
+          *.dll)
+            LUA_CPATH="./target/debug/?.dll;;"
+            ;;
+          *.dylib)
+            LUA_CPATH="./target/debug/?.dylib;;"
+            ;;
+          *.so)
+            LUA_CPATH="./target/debug/?.so;;"
+            ;;
+        esac
+
+        LUA_PATH="./?.lua;;" LUA_CPATH="$LUA_CPATH" luajit "$SCRIPT"
+
+  test-integration:
+    cmds:
+      - cargo build
+      - |
+        LIB="{{.LIB_FILE}}"
+        SCRIPT="scripts/test_integration.lua"
+
+        case "$LIB" in
+          *.dll)
+            cp "$LIB" target/debug/libtes3mp_valkey_rs.dll
+            LUA_CPATH="./target/debug/?.dll;;"
+            ;;
+          *.dylib)
+            LUA_CPATH="./target/debug/?.dylib;;"
+            ;;
+          *.so)
+            LUA_CPATH="./target/debug/?.so;;"
+            ;;
+        esac
+
+        LUA_PATH="./?.lua;;" LUA_CPATH="$LUA_CPATH" luajit "$SCRIPT"
+  test-all:
+    cmds:
+      - task: test-unit
+      - task: test-integration
+
+# --------------------------------------------------
+# Convenience workflows
+# --------------------------------------------------
+  dev:
+    cmds:
+      - task: build
+
+  dev-push:
+    deps: [build]
+    cmds:
+      - task: copy-lib
+      - task: copy-lua
+
+  release:
+    cmds:
+      - task: build-release
+
+  release-push:
+    deps: [build-release]
+    cmds:
+      - task: copy-lib
+      - task: copy-lua
